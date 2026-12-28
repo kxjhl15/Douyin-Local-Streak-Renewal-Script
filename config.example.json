@@ -1,0 +1,14 @@
+{
+  "说明": "两轮制：23:59 触发第一轮，进程守候到 00:01 发第二轮，每轮给 targets 里每个用户各发一条。首次运行会由 续火花.py 自动把本文件复制成 config.json；config.json 已被 .gitignore 排除，请勿把真实链接提交到 GitHub。targets 填写格式示例：{\"name\": \"好友A\", \"url\": \"https://v.douyin.com/xxxxxxxxxxx/\", \"enabled\": true}；enabled 改 false 可停用某用户。messages 只留一条就是固定发送。发送状态.json 按火花夜记录两轮完成情况，防止重复发送。",
+  "targets": [],
+  "round_names": { "1": "23:59 轮", "2": "00:01 轮" },
+  "messages": [
+    "🔥",
+    "续火花"
+  ],
+  "random_delay_seconds": [0, 10],
+  "between_targets_seconds": [3, 8],
+  "typing_delay_ms": [60, 160],
+  "headless": false,
+  "channel": "msedge"
+}
