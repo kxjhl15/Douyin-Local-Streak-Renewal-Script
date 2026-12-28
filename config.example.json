@@ -1,6 +1,18 @@
 {
-  "说明": "两轮制：23:59 触发第一轮，进程守候到 00:01 发第二轮，每轮给 targets 里每个用户各发一条。首次运行会由 续火花.py 自动把本文件复制成 config.json；config.json 已被 .gitignore 排除，请勿把真实链接提交到 GitHub。targets 填写格式示例：{\"name\": \"好友A\", \"url\": \"https://v.douyin.com/xxxxxxxxxxx/\", \"enabled\": true}；enabled 改 false 可停用某用户。messages 只留一条就是固定发送。发送状态.json 按火花夜记录两轮完成情况，防止重复发送。",
+  "说明": "两轮制：23:59 触发第一轮，进程守候到 00:01 发第二轮，每轮给 targets 里每个用户各发一条。首次运行会由 续火花.py 自动把本文件复制成 config.json；config.json 已被 .gitignore 排除，请勿把真实链接提交到 GitHub。targets 填写格式示例：{\"name\": \"好友A\", \"url\": \"https://v.douyin.com/xxxxxxxxxxx/\", \"enabled\": true}；enabled 改 false 可停用某用户。messages 只留一条就是固定发送。发送状态.json 按火花夜记录两轮完成情况，防止重复发送。可选项一：targets 每项可加 message 字段（字符串=固定发这条，或字符串数组=该用户专属候选池随机选一条），不写则用全局 messages 随机选。可选项二：双击「添加用户.bat」粘贴主页链接或整段分享口令即可自动加入新用户，也可命令行 python 续火花.py --add \"链接或整段口令\" --name 备注 --message 专属消息；添加结果只写本地 config.json，不会上传。自主定时：改 schedule.rounds 即可自定义任意轮次与时刻（time=HH:MM、day_offset=相对首日加几天、name=日志名），改完双击「注册定时任务.bat」重新注册；任务名改 schedule.task_name；守候上限 max_wait_seconds、补发容差 catch_up_minutes 也可调。",
   "targets": [],
+  "schedule": {
+    "rounds": [
+      { "time": "23:59", "name": "23:59 轮", "day_offset": 0 },
+      { "time": "00:01", "name": "00:01 轮", "day_offset": 1 }
+    ],
+    "night_boundary_hour": 12,
+    "task_name": "XuHuoHua",
+    "start_when_available": true,
+    "allow_battery": true,
+    "max_wait_seconds": 480,
+    "catch_up_minutes": 60
+  },
   "round_names": { "1": "23:59 轮", "2": "00:01 轮" },
   "messages": [
     "🔥",

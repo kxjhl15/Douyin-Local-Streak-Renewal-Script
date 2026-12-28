@@ -18,8 +18,10 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-schtasks /Create /TN "XuHuoHua" /XML "%~dp0任务定义.xml" /F
+for /f "delims=" %%i in ('!PYCMD! "%~dp0setup_task.py" --name') do set "TN=%%i"
+if not defined TN set "TN=XuHuoHua"
+schtasks /Create /TN "!TN!" /XML "%~dp0任务定义.xml" /F
 echo.
-echo If you see SUCCESS above, the daily task is registered: 23:59 and 00:01.
-schtasks /Query /TN "XuHuoHua" /FO LIST
+echo If you see SUCCESS above, the task follows schedule.rounds in config.json.
+schtasks /Query /TN "!TN!" /FO LIST
 pause

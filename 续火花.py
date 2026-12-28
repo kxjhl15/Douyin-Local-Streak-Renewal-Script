@@ -15,6 +15,7 @@
   取消定时任务.bat    删除计划任务
   自检.bat            只检查环境，不打开浏览器、不发消息
   立即发一次.bat      手动跑一轮，便于测试
+  添加用户.bat        粘贴主页链接，自动加入续火花用户列表
   执行日志.txt        每次运行的详细记录（每天检查这个，gitignore）
   截图\\               失败时自动截图，便于排查（gitignore）
   BrowserProfile\\     浏览器登录态（首次登录后自动生成，gitignore，请勿删除）
@@ -23,11 +24,14 @@
   python 续火花.py            正常执行（会真的私信发消息）
   python 续火花.py --now       跳过随机延迟，立即发一次
   python 续火花.py --check    只自检环境，不发消息
+  python 续火花.py --add "主页链接或整段口令"   加入续火花用户
+                          可选 --name 备注 / --message 专属消息
 """
 from __future__ import annotations
 
 import json
 import random
+import re
 import sys
 import time
 import traceback
@@ -76,6 +80,171 @@ def load_config() -> dict:
         return json.load(f)
 
 
+DEFAULT_SCHEDULE = {
+    "rounds": [
+        {"time": "23:59", "name": "23:59 轮", "day_offset": 0},
+        {"time": "00:01", "name": "00:01 轮", "day_offset": 1},
+    ],
+    "night_boundary_hour": 12,
+    "task_name": "XuHuoHua",
+    "start_when_available": True,
+    "allow_battery": True,
+    "max_wait_seconds": 480,
+    "catch_up_minutes": 60,
+}
+
+
+def load_schedule(cfg: dict) -> dict:
+    """配置驱动的轮次表；旧配置没有 schedule 段时回落到默认两轮（23:59 / 次日 00:01）。
+
+    rounds 每项：time=HH:MM，name=日志里的名字，day_offset=相对火花夜首日加几天，
+    next_day=true 等价于 day_offset=1。轮数不限，时间全部由使用者/其他 Agent 自定义。
+    """
+    sched_cfg = cfg.get("schedule") or {}
+    use_legacy_names = not sched_cfg.get("rounds")
+    s = dict(DEFAULT_SCHEDULE)
+    s.update(sched_cfg)
+    rounds = []
+    legacy_names = cfg.get("round_names") or {}
+    for i, r in enumerate(s.get("rounds") or [], 1):
+        if isinstance(r, str):
+            r = {"time": r}
+        if not isinstance(r, dict) or not r.get("time"):
+            continue
+        try:
+            hh, mm = (int(x) for x in str(r["time"]).strip().split(":"))
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                raise ValueError
+        except Exception:
+            log(f"schedule.rounds 第 {i} 项时间格式不合法（应为 HH:MM），已忽略：{r}", "WARN")
+            continue
+        name = r.get("name") or f"第{i}轮"
+        if use_legacy_names:
+            name = legacy_names.get(str(i)) or name
+        rounds.append({
+            "time": f"{hh:02d}:{mm:02d}",
+            "name": name,
+            "day_offset": int(r.get("day_offset", 1 if r.get("next_day") else 0)),
+        })
+    if not rounds:
+        rounds = [dict(x) for x in DEFAULT_SCHEDULE["rounds"]]
+        for i, x in enumerate(rounds, 1):
+            x["name"] = legacy_names.get(str(i), x["name"])
+    s["rounds"] = rounds
+    return s
+
+
+def round_datetime(round_def: dict, night: str) -> datetime:
+    """某轮在指定火花夜的绝对时刻（night 格式 YYYY-MM-DD）"""
+    hh, mm = (int(x) for x in round_def["time"].split(":"))
+    d = datetime.strptime(night, "%Y-%m-%d")
+    return d + timedelta(days=int(round_def.get("day_offset", 0)), hours=hh, minutes=mm)
+
+
+SHORT_LINK_RE = re.compile(r"https?://v\.douyin\.com/[A-Za-z0-9_-]+/?")
+USER_LINK_RE = re.compile(r"https?://(?:www\.)?douyin\.com/user/[A-Za-z0-9_=-]+/?")
+
+
+def extract_profile_url(text: str) -> str | None:
+    """从整段抖音分享口令里提取主页链接；支持 v.douyin.com 短链与 www.douyin.com/user/ 长链"""
+    if not text:
+        return None
+    m = SHORT_LINK_RE.search(text)
+    if m:
+        return m.group(0).rstrip("/") + "/"
+    m = USER_LINK_RE.search(text)
+    if m:
+        return m.group(0)
+    return None
+
+
+def url_key(url: str) -> str:
+    return (url or "").strip().rstrip("/").split("?")[0]
+
+
+def add_target(raw: str, name: str | None = None, message: str | None = None) -> int:
+    """把一条主页链接（或整段分享口令）加入 config.json 的 targets。
+
+    自动去重、自动编号；可选 --name 指定备注、--message 指定该用户专属消息。
+    只写本地 config.json（已被 gitignore 排除），不会改模板、不会上传任何链接。
+    """
+    url = extract_profile_url(raw)
+    if not url:
+        log("未识别到抖音主页链接，请粘贴完整分享口令或 https://v.douyin.com/xxx/ 链接", "FAIL")
+        log("===== 添加用户结果：失败（链接无法识别） =====")
+        return 2
+    cfg = load_config()
+    targets = cfg.setdefault("targets", [])
+    for t in targets:
+        if url_key(t.get("url", "")) == url_key(url):
+            log(f"该用户已在列表中：{t.get('name')} -> {t.get('url')}（enabled={t.get('enabled', True)}），未重复添加", "WARN")
+            log("===== 添加用户结果：已存在，无需改动 =====")
+            return 0
+    item = {"name": name or f"用户{len(targets) + 1}", "url": url, "enabled": True}
+    if message:
+        item["message"] = message
+    targets.append(item)
+    CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if isinstance(message, str) and message:
+        extra = f"，专属消息「{message}」"
+    elif isinstance(message, list) and message:
+        extra = f"，专属候选池 {len(message)} 条"
+    else:
+        extra = "（消息走全局随机）"
+    log(f"已添加续火花用户：{item['name']} -> {url}{extra}", "OK")
+    for j, t in enumerate(targets, 1):
+        log(f"  当前列表 {j}/{len(targets)}：{t.get('name')} -> {t.get('url')}（enabled={t.get('enabled', True)}）")
+    log(f"===== 添加用户结果：成功，当前共 {len(targets)} 个用户（仅写入本地 config.json，不会上传） =====")
+    return 0
+
+
+def list_targets(as_json: bool = False) -> int:
+    """列出当前配置与目标用户；--json 输出机器可读格式，方便其他 Agent 直接消费"""
+    cfg = load_config()
+    sched = load_schedule(cfg)
+    data = {
+        "config_file": str(CONFIG_FILE),
+        "task_name": sched.get("task_name"),
+        "rounds": sched["rounds"],
+        "messages": cfg.get("messages") or [],
+        "targets": cfg.get("targets") or [],
+    }
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(f"配置文件：{data['config_file']}")
+        print(f"任务名：{data['task_name']}｜轮次：" + "、".join(
+            f"{r['time']}({r['name']})" for r in data["rounds"]))
+        print(f"全局消息池：{data['messages']}")
+        print(f"目标用户 {len(data['targets'])} 个：")
+        for i, t in enumerate(data["targets"], 1):
+            _, src = pick_message(t, data["messages"] or ["续火花"])
+            print(f"  {i}. {t.get('name')} | {t.get('url')} | enabled={t.get('enabled', True)} | {src}")
+    return 0
+
+
+def remove_target(raw: str) -> int:
+    """按链接或名字移除用户，只改本地 config.json"""
+    url = extract_profile_url(raw)
+    key = url_key(url) if url else ""
+    cfg = load_config()
+    targets = cfg.get("targets") or []
+    kept, removed = [], []
+    for t in targets:
+        match = (key and url_key(t.get("url", "")) == key) or (raw and raw.strip() == str(t.get("name", "")))
+        (removed if match else kept).append(t)
+    if not removed:
+        log(f"未找到匹配的用户（{raw}），未做改动", "WARN")
+        log("===== 移除用户结果：未找到 =====")
+        return 1
+    cfg["targets"] = kept
+    CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    for t in removed:
+        log(f"已移除续火花用户：{t.get('name')} -> {t.get('url')}", "OK")
+    log(f"===== 移除用户结果：成功，当前共 {len(kept)} 个用户 =====")
+    return 0
+
+
 def screenshot(page, tag: str) -> str:
     SHOT_DIR.mkdir(parents=True, exist_ok=True)
     p = SHOT_DIR / f"{datetime.now():%Y%m%d_%H%M%S}_{tag}.png"
@@ -86,10 +255,19 @@ def screenshot(page, tag: str) -> str:
         return f"(截图失败: {e})"
 
 
-def night_key() -> str:
-    """23:59 与次日 00:01 属于同一个「火花夜」，统一用 23:59 那天的日期做键"""
+def night_key(cfg: dict | None = None) -> str:
+    """同一个「火花夜」共用一个日期键；分界小时可用 schedule.night_boundary_hour 调整"""
+    if cfg is None:
+        try:
+            cfg = load_config()
+        except Exception:
+            cfg = {}
+    try:
+        boundary = int(load_schedule(cfg).get("night_boundary_hour", 12))
+    except Exception:
+        boundary = 12
     n = datetime.now()
-    return (n if n.hour >= 12 else n - timedelta(days=1)).strftime("%Y-%m-%d")
+    return (n if n.hour >= boundary else n - timedelta(days=1)).strftime("%Y-%m-%d")
 
 
 def load_state() -> dict:
@@ -129,18 +307,22 @@ def wait_for_unlock(timeout: int = 60) -> bool:
     return True
 
 
-def wait_until_0001(max_wait: int = 480) -> None:
-    """第一轮发完后等到 00:01 再发第二轮；若已过 00:01 则立即发，不空等"""
-    n = datetime.now()
-    target = (n + timedelta(days=1)).replace(hour=0, minute=1, second=0, microsecond=0) if n.hour >= 12 \
-        else n.replace(hour=0, minute=1, second=0, microsecond=0)
-    secs = (target - n).total_seconds()
+def wait_for_round(round_def: dict, night: str, max_wait: int, catch_up: int) -> bool:
+    """按配置等到本轮时刻；返回 False 表示超出守候上限或已错过，应交给计划任务对应触发点"""
+    target = round_datetime(round_def, night)
+    secs = (target - datetime.now()).total_seconds()
+    tag = f"「{round_def['name']}」{round_def['time']}"
+    if secs > max_wait:
+        log(f"{tag} 距现在 {int(secs / 60)} 分钟，超出单进程守候上限 {int(max_wait / 60)} 分钟；"
+            f"本进程不等待，交给计划任务对应触发点执行")
+        return False
+    if secs < -catch_up * 60:
+        log(f"{tag} 已过去 {int(-secs / 60)} 分钟（超过补发容差 {catch_up} 分钟），跳过", "WARN")
+        return False
     if secs > 0:
-        secs = min(secs, max_wait)
-        log(f"第一轮已发完，等待 {int(secs)} 秒到 00:01 再发第二轮")
+        log(f"等待 {int(secs)} 秒到 {round_def['time']} 执行 {tag}")
         time.sleep(secs)
-    else:
-        log("当前已过 00:01（第一轮耗时较长），立即发第二轮", "WARN")
+    return True
 
 
 def release_lock() -> None:
@@ -347,7 +529,12 @@ def send_to_target(context, page, target: dict, message: str, idx: int, total: i
 
 def check_task_xml() -> dict:
     """只读解析 Windows 计划任务定义文件；不调用被安全策略拉黑的 schtasks.exe"""
-    p = Path(r"C:\Windows\System32\Tasks\XuHuoHua")
+    task = "XuHuoHua"
+    try:
+        task = str(load_schedule(load_config()).get("task_name") or task)
+    except Exception:
+        pass
+    p = Path(r"C:\Windows\System32\Tasks") / task
     if not p.exists():
         return {"exists": False}
     try:
@@ -374,6 +561,7 @@ def check_task_xml() -> dict:
 def self_check() -> int:
     log("===== 自检开始（不打开浏览器、不发送消息）=====")
     ok, warn = True, 0
+    cfg = {}
     def W(msg):
         nonlocal warn
         warn += 1
@@ -390,12 +578,27 @@ def self_check() -> int:
             log("配置不完整：messages 不能为空", "FAIL")
             ok = False
         for t in targets:
-            log(f"目标：{t.get('name')} -> {t.get('url')}")
+            custom = t.get("message")
+            if isinstance(custom, str) and custom.strip():
+                src = f"专属消息「{custom}」"
+            elif isinstance(custom, list) and [x for x in custom if isinstance(x, str) and x.strip()]:
+                src = f"专属候选池 {len([x for x in custom if isinstance(x, str) and x.strip()])} 条"
+            elif custom not in (None, "", []):
+                W(f"目标 {t.get('name')} 的 message 格式不合法（应为字符串或字符串数组），将忽略并回退到全局 messages")
+                src = "全局随机（message 格式不合法，已回退）"
+            else:
+                src = f"全局随机（{len(msgs)} 条）"
+            log(f"目标：{t.get('name')} -> {t.get('url')}｜{src}")
         lo, hi = cfg.get("random_delay_seconds", [0, 110])
         log(f"随机延迟 {lo}~{hi} 秒；每轮串行 {len(targets)} 个用户，实测单轮约 2~3 分钟")
-        log(f"轮次配置：{cfg.get('round_names', {})}（23:59 轮 + 00:01 轮）")
+        sched = load_schedule(cfg)
+        log("轮次表（schedule.rounds）：" + "、".join(
+            f"{r['time']}({r['name']}" + (f",+{r['day_offset']}天" if r["day_offset"] else "") + ")"
+            for r in sched["rounds"]))
+        log(f"任务名 {sched.get('task_name')}，守候上限 {sched.get('max_wait_seconds')} 秒，"
+            f"补发容差 {sched.get('catch_up_minutes')} 分钟")
         if len(targets) > 1:
-            W("抖音 IM 面板加载慢，第一轮末尾可能跨过 00:01；第二轮在第一轮结束后、不早于 00:01 发出")
+            W("抖音 IM 面板加载慢，多用户串行发送时后续轮次可能顺延，属正常现象")
     except Exception as e:
         log(f"配置读取失败：{e}", "FAIL")
         ok = False
@@ -435,10 +638,11 @@ def self_check() -> int:
             W("错过触发时间不会补跑（睡眠/关机当晚就没了）")
         if t.get("logon") == "InteractiveToken":
             W("需 Windows 处于已登录状态，锁屏/注销时可能无法弹出浏览器")
-        if len(starts) < 2:
-            W(f"当前触发点只有 {len(starts)} 个，请双击「注册定时任务.bat」重新注册为 23:59 + 00:01 双触发点")
+        expected = len(load_schedule(cfg)["rounds"])
+        if len(starts) < expected:
+            W(f"当前触发点 {len(starts)} 个，少于配置的 {expected} 轮；请双击「注册定时任务.bat」按 schedule 重新注册")
         else:
-            log(f"触发点已覆盖两个时间点：{starts}")
+            log(f"触发点已覆盖配置的 {expected} 轮：{starts}")
 
     if LOCK_FILE.exists():
         age = int(time.time() - LOCK_FILE.stat().st_mtime)
@@ -449,12 +653,13 @@ def self_check() -> int:
 
     try:
         st = load_state()
-        nk = night_key()
+        nk = night_key(cfg)
         cur = st.get(nk, {})
         r1 = f"已完成 {cur['1']}" if "1" in cur else "未发"
         r2 = f"已完成 {cur['2']}" if "2" in cur else "未发"
         log(f"最近火花夜 {nk} 轮次状态：第1轮 {r1}；第2轮 {r2}")
-        log(f"下一轮火花夜 {datetime.now().strftime('%Y-%m-%d')} 23:59（跨零点后为 00:01 轮）")
+        first = load_schedule(cfg)["rounds"][0]
+        log(f"下一轮火花夜 {datetime.now().strftime('%Y-%m-%d')} {first['time']}（{first['name']}）")
     except Exception as e:
         W(f"读取轮次状态失败：{e}")
 
@@ -477,6 +682,22 @@ def self_check() -> int:
     return 0 if ok else 1
 
 
+def pick_message(target: dict, messages: list) -> tuple[str, str]:
+    """可选功能：每个用户可单独配置 message，没配就用全局 messages 随机选。
+
+    message 可以是字符串（该用户固定发这条），也可以是字符串数组（该用户自己的候选池，随机选一条）。
+    返回 (消息内容, 来源说明)，来源写进日志方便每天核对。
+    """
+    custom = target.get("message")
+    if isinstance(custom, str) and custom.strip():
+        return custom, "用户专属消息"
+    if isinstance(custom, list):
+        pool = [x for x in custom if isinstance(x, str) and x.strip()]
+        if pool:
+            return random.choice(pool), "用户专属候选池"
+    return random.choice(messages), "全局随机"
+
+
 def run_round(ctx, page, cfg, round_no: int, round_name: str) -> dict:
     """给所有启用用户各发一条，返回统计"""
     targets = [t for t in cfg.get("targets", []) if t.get("enabled", True)]
@@ -484,7 +705,8 @@ def run_round(ctx, page, cfg, round_no: int, round_name: str) -> dict:
     stat = {"OK": 0, "WARN": 0, "FAIL": 0}
     log(f"===== 第{round_no}轮（{round_name}）开始，共 {len(targets)} 个用户 =====")
     for i, t in enumerate(targets, 1):
-        msg = random.choice(messages)
+        msg, src = pick_message(t, messages)
+        log(f"[第{round_no}轮][{i}/{len(targets)}] {t.get('name')} 消息选择：「{msg}」（{src}）")
         try:
             stat[send_to_target(ctx, page, t, msg, i, len(targets))] += 1
         except Exception as e:
@@ -517,19 +739,23 @@ def run() -> int:
             log("===== 本次结果：失败（未配置目标用户） =====")
             return 2
 
-        nk = night_key()
+        nk = night_key(cfg)
         st = load_state()
         night = st.setdefault(nk, {})
         manual = "--now" in sys.argv
+        sched = load_schedule(cfg)
+        rdefs = sched["rounds"]
+        max_wait = int(sched.get("max_wait_seconds", 480))
+        catch_up = int(sched.get("catch_up_minutes", 60))
         if manual:
-            rounds = [1]
             night = {}  # 手动测试不读、也不写正式轮次状态
+            log(f"火花夜 {nk}，手动立即模式：只跑一轮，不按时刻等待")
         else:
-            rounds = [r for r in (1, 2) if str(r) not in night]
-        names = cfg.get("round_names", {})
-        log(f"火花夜 {nk}，本进程待执行轮次：{rounds}" + ("（手动立即模式，只跑一轮）" if manual else ""))
-        if not rounds:
-            log("===== 本次结果：两轮均已完成，跳过 =====")
+            log(f"火花夜 {nk}，轮次表：" + "、".join(
+                f"{r['time']}({r['name']}" + (f",+{r['day_offset']}天" if r["day_offset"] else "") + ")"
+                for r in rdefs))
+        if not manual and all(str(i) in night for i in range(1, len(rdefs) + 1)):
+            log(f"===== 本次结果：{len(rdefs)} 轮均已完成，跳过 =====")
             return 0
 
         # 首轮前只做小幅随机延迟，避免像旧的 0~110 秒那样漂出时间窗口
@@ -575,13 +801,16 @@ def run() -> int:
             except Exception as e:
                 log(f"打开抖音网页版时出现异常（继续执行）：{e}", "WARN")
 
-            for rnd in rounds:
-                if rnd == 2 and not manual:
-                    wait_until_0001()
+            for rnd in range(1, len(rdefs) + 1):
+                rd = rdefs[rnd - 1]
                 if str(rnd) in night:
-                    log(f"第{rnd}轮已标记完成，跳过")
+                    log(f"第{rnd}轮（{rd['name']}）已标记完成，跳过")
                     continue
-                results[rnd] = run_round(ctx, page, cfg, rnd, names.get(str(rnd), f"第{rnd}轮"))
+                if not manual and not wait_for_round(rd, nk, max_wait, catch_up):
+                    break
+                results[rnd] = run_round(ctx, page, cfg, rnd, rd["name"])
+                if manual:
+                    break  # 手动模式只跑一轮
                 night[str(rnd)] = stamp()
                 save_state(st)
             ctx.close()
@@ -597,6 +826,33 @@ def run() -> int:
 
 def main() -> int:
     try:
+        flag = next((f for f in ("--add", "--添加用户") if f in sys.argv), None)
+        if flag:
+            i = sys.argv.index(flag)
+            tail = sys.argv[i + 1:]
+            parts = []
+            for a in tail:
+                if a.startswith("--"):
+                    break
+                parts.append(a)
+            raw = " ".join(parts).strip()
+            if not raw:
+                print("请粘贴抖音主页链接或整段分享口令，然后按回车：")
+                try:
+                    raw = input().strip()
+                except EOFError:
+                    raw = ""
+            def opt(key):
+                if key in sys.argv and len(sys.argv) > sys.argv.index(key) + 1:
+                    return sys.argv[sys.argv.index(key) + 1]
+                return None
+            return add_target(raw, opt("--name"), opt("--message"))
+        if "--list" in sys.argv or "--list-users" in sys.argv:
+            return list_targets(as_json="--json" in sys.argv)
+        if "--remove" in sys.argv:
+            i = sys.argv.index("--remove")
+            val = " ".join(a for a in sys.argv[i + 1:] if not a.startswith("--"))
+            return remove_target(val)
         if "--check" in sys.argv or "--自检" in sys.argv:
             return self_check()
         return run()
