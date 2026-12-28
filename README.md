@@ -1,12 +1,41 @@
-# 续火花 · 抖音网页版每日自动私信
+<div align="center">
 
-每天 **23:59** 和 **次日 00:01** 各执行一轮，自动打开抖音网页版，给配置里指定的好友各发送一条私信（表情或一句话），用来维持「火花」。
+# 🔥 续火花
 
-基于 Python + Playwright 驱动本机 Edge，登录态保存在本地浏览器配置里，不上传任何账号凭据。
+### Douyin Local Streak Renewal Script
 
-**配置驱动、易扩展**：时间点、轮次数量、任务名、目标用户、消息内容全部在 `config.json` 里，使用者可自主定时、自主增减目标；其他 Agent 拉下仓库后按 [`AGENTS.md`](AGENTS.md) 的接口契约即可定制，无需改 Python 源码。
+**配置驱动的本地自动化引擎 —— 在正确的时间，把正确的消息，发给正确的人。**
 
-> ⚠️ 这是自动化操作抖音网页版的工具，可能触发平台风控或违反平台使用条款，账号有被限制的风险。请自行评估后再使用，作者不承担由此产生的任何后果。仅建议用于自己的账号、低频、小范围场景。
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Playwright](https://img.shields.io/badge/Playwright-Automation-45ba4b?logo=playwright&logoColor=white)](https://playwright.dev/)
+[![Windows](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)]()
+[![MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+[![Config-Driven](https://img.shields.io/badge/Architecture-Config--Driven-ff6a3d)]()
+[![AGENTS.md](https://img.shields.io/badge/Agent-Ready-8a2be2)](AGENTS.md)
+
+</div>
+
+---
+
+## 这是什么
+
+`续火花` 是一套**完全运行在本机、100% 配置驱动**的定时私信引擎。每天在你定义的时刻自动拉起本机 Edge，复用本地浏览器登录态，依次进入指定好友的抖音主页、打开私信面板、键入并**真正提交**一条消息（表情或一句话），用于维持「火花」。
+
+它不是爬虫，不采集数据，不联网回传。好友列表、消息文案、登录 Cookie、执行日志、失败截图全部留在本地磁盘；仓库本身是一份**不含任何个人信息的、可直接公开分发的源码**。
+
+设计上把「调度 / 目标 / 内容」三层从 Python 代码中彻底抽离：
+
+| 层 | 由谁决定 | 载体 |
+| --- | --- | --- |
+| **何时发** | 使用者 | `schedule.rounds` —— 轮数任意、时刻任意、跨零点 `day_offset` |
+| **发给谁** | 使用者 | `targets` · `添加用户.bat` · `--add`（整段分享口令自动提取短链） |
+| **发什么** | 使用者 | 全局 `messages` 池，或 `targets[].message` 每人专属文案 / 专属候选池 |
+| **怎么算成功** | 引擎 | 5 步发送流水 + 轮次状态去重 + 追加式日志 + 失败自动截图 |
+
+Windows 计划任务只负责「到点把进程拉起来」；轮次守候、去重、异常兜底、浏览器生命周期全在脚本内闭环。`setup_task.py` 按配置**动态生成**任务 XML，因此仓库里没有任何硬编码的个人路径或用户名。其他 Agent 按 [`AGENTS.md`](AGENTS.md) 的接口契约接入即可，`--list --json` 提供机器可读配置视图 —— **定制无需改动一行 Python 源码**。
+
+> [!WARNING]
+> 这是自动化操作抖音网页版的工具，可能触发平台风控或违反平台使用条款，账号有被限制的风险。请自行评估后再使用，作者不承担由此产生的任何后果。仅建议用于自己的账号、低频、小范围场景。本项目与抖音 / 字节跳动无任何关联。
 
 ---
 
@@ -19,6 +48,24 @@
 - **可选 · 每用户不同消息**：`targets` 每项可单独写 `message`（字符串固定发，或字符串数组作为该用户专属候选池）；不写则用全局 `messages` 随机。日志会标注每个用户的消息来源。
 - **可选 · 发链接即加用户**：双击 `添加用户.bat` 粘贴主页链接或整段分享口令，自动提取短链、去重、追加到 `config.json`；也支持 `--add` 命令行。
 - **自主定时 / Agent 友好**：`schedule.rounds` 定义任意多轮与任意时刻，计划任务触发点按它自动生成；`--list --json` 提供机器可读配置接口，见 `AGENTS.md`。
+
+---
+
+## 架构一览
+
+```
+Windows 任务计划程序   ← setup_task.py 按 schedule.rounds 动态生成 N 个触发点
+        │  到点拉起（交互式登录态）
+        ▼
+    run.py  ──►  续火花.py
+                  ├─ load_schedule()     解析轮次表，向后兼容无 schedule 的旧配置
+                  ├─ 发送状态.json      按「火花夜 + 轮次」幂等去重
+                  ├─ 运行锁.lock        防并发抢同一 BrowserProfile
+                  ├─ Playwright + Edge  复用本地登录态，非无头、反自动化检测
+                  └─ run_round()        逐用户 5 步发送 ──► 执行日志.txt / 截图/
+```
+
+调度与执行解耦：间隔短的轮次由**单进程连续守候**，间隔长的轮次由**独立触发点各自拉起**，二者都靠状态文件收敛到「每轮恰好一次」。
 
 ---
 
